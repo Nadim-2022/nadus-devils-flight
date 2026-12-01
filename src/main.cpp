@@ -81,6 +81,7 @@ static QueueHandle_t rc_mailbox;
 static QueueHandle_t flow_mailbox;
 static volatile bool flow_print_on = false; // "flow" command, raw sensor print
 static volatile bool channels_print_on = false; // "channels" command, all RC channels
+static volatile bool speed_print_on = false; // "speed" command, flow / accel / blended speed
 
 // --- Channel setup (ELRS default AETR order) ---
 #define CH_THROTTLE   2      // CH3 = index 2
@@ -101,6 +102,7 @@ enum SerialCmd {
     CMD_LEVEL, // "level"
     CMD_FLOW, // "flow"
     CMD_CHANNELS, // "channels"
+    CMD_SPEED, // "speed"
     CMD_UNKNOWN
 };
 
@@ -130,6 +132,7 @@ SerialCmd serial_poll_command(void) {
             if (strcmp(line, "level") == 0) return CMD_LEVEL;
             if (strcmp(line, "flow") == 0) return CMD_FLOW;
             if (strcmp(line, "channels") == 0) return CMD_CHANNELS;
+            if (strcmp(line, "speed") == 0) return CMD_SPEED;
             return CMD_UNKNOWN;
         }
         if (len < sizeof(line) - 1) {
@@ -979,8 +982,36 @@ static constexpr uint8_t FLOW_MIN_QUALITY = 50; // quality range not in the docs
 static constexpr float FLOW_MIN_HEIGHT_M = 0.50f; // reads about 2x too much at 20 cm, right at 80 cm
 static constexpr float FLOW_MAX_HEIGHT_M = 5.0f;
 static constexpr float FLOW_MAX_TILT_DEG = 30.0f; // flow not used when tilted more
-static constexpr float FLOW_SPEED_FILTER = 0.1f; // low pass on the flow speed
+static constexpr float FLOW_SPEED_FILTER = 0.1f; // low pass on the flow speed, only when the accel blend is off
 static constexpr bool FLOW_REMOVE_ROTATION = true; // take the gyro out of the flow
+static constexpr uint32_t FLOW_DELAY_US = 25000; // middle of the flow picture is this old when the frame comes in, from the flight log 2026-11-26
+static constexpr uint32_t FLOW_FRAME_US = 10000; // one flow frame at 100 Hz
+
+// Speed from the accel, pulled to the flow
+// accel is quick but drifts, flow is late and noisy but doesn't drift
+static constexpr bool USE_ACCEL_BLEND = false; // false = flow speed with the low pass, accel was all motor vibration in flight 2026-11-26
+static constexpr float FLOW_SPEED_PULL = 0.08f; // part of the flow difference taken every flow frame
+static constexpr float ACCEL_OFFSET_PULL = 0.05f; // m/s2 per m/s every flow frame, learns the accel offset (BNO angle a bit off), 0.20 swung too much on the bench
+static constexpr float MAX_ACCEL_OFFSET = 1.0f; // m/s2
+static constexpr uint32_t ACCEL_TIMEOUT_US = 50000;
+
+// Speed from the tilt between the flow frames, pulled to the flow (same pull / offset as above)
+// leaning gives g * tan(angle) sideways, the air slows it down
+// fills in the flow's 0.16 m/s steps, no accel needed so no motor vibration
+static constexpr bool USE_TILT_BLEND = true; // false = flow speed with the low pass only
+static constexpr float TILT_ACCEL_GAIN = 0.6f; // 1.0 = full g * tan, 0.6 fitted best on the flight logs 2026-11-26
+static constexpr float TILT_DRAG = 0.3f; // 1/s, speed lost to the air
+static constexpr float GRAVITY = 9.81f;
+
+// Position from the flow only (like INAV), the blended speed only fills in between
+// flow steps add up right over time, a tilt guess going off can't turn into a circle
+static constexpr bool USE_FLOW_POSITION = true; // false = position from the blended speed only (flights up to 2026-11-30)
+static constexpr float FLOW_POSITION_PULL = 1.0f; // 1/s, position pulled to the flow only one, INAV uses 1.0
+
+// BNO085 linear acceleration (gravity taken out), X forward, Y left
+// same axes as IMU_ROLL_DIRECTION / IMU_PITCH_DIRECTION, check with "speed" on the bench
+static constexpr float ACCEL_FORWARD_DIRECTION = +1.0f;
+static constexpr float ACCEL_RIGHT_DIRECTION = -1.0f;
 
 // MTF-01P mounted under the frame looking down
 // sensor X = forward, Y = right (axes test 2026-11-24)
@@ -989,9 +1020,9 @@ static constexpr float FLOW_FORWARD_DIRECTION = +1.0f;
 static constexpr float FLOW_RIGHT_DIRECTION = +1.0f;
 
 // Position hold
-static constexpr float POSITION_GAIN = 0.7f; // m/s back per m away from the hold point (1.0 overshot after a gust)
-static constexpr float MAX_HOLD_SPEED_M_S = 0.3f; // comes back slow, less overshoot
-static constexpr float MAX_HOLD_TILT_DEG = 8.0f;
+static constexpr float POSITION_GAIN = 1.0f; // m/s back per m away from the hold point, 0.7 was soft once the flow tilt fix was in
+static constexpr float MAX_HOLD_SPEED_M_S = 0.5f;
+static constexpr float MAX_HOLD_TILT_DEG = 12.0f;
 static constexpr float BRAKE_DONE_SPEED_M_S = 0.3f; // sticks let go, hold point set below this speed
 
 // Auto height, laser only (no BMP581)
@@ -1012,7 +1043,7 @@ static constexpr int RANGE_JUMP_READINGS = 5; // unless this many jumps in a row
 // Take off
 static constexpr uint32_t SPIN_UP_MS = 1500; // props at idle after arming
 static constexpr float TAKEOFF_START_THROTTLE = 0.25f;
-static constexpr float HOVER_THROTTLE_GUESS = 0.40f; // hover in the flights 2026-11-24, I learns the rest
+static constexpr float HOVER_THROTTLE_GUESS = 0.41f; // average hover in the flight 2026-11-25, I learns the rest
 static constexpr float TAKEOFF_THROTTLE_RAMP = 0.10f; // throttle added per second until it lifts
 static constexpr float TAKEOFF_MAX_THROTTLE = 0.70f;
 static constexpr uint32_t NO_LIFTOFF_MS = 2000; // at max take off throttle this long = give up
@@ -1055,7 +1086,7 @@ static constexpr uint32_t ESC_STARTUP_MS = 4000;
 static Pid::Settings angle_pid_settings()
 {
     Pid::Settings settings;
-    settings.proportional_gain = 6.0f;
+    settings.proportional_gain = 5.5f; // 6 wobbled a little
     settings.output_limit = MAX_TILT_SPEED_DEG_S;
     return settings;
 }
@@ -1065,7 +1096,7 @@ static Pid::Settings roll_pitch_speed_pid_settings()
     Pid::Settings settings;
     settings.proportional_gain = 0.0010f;
     settings.integral_gain = 0.0015f;
-    settings.derivative_gain = 0.0f;//0.00002f;
+    settings.derivative_gain = 0.0f; // 0.00001 doubled motor jitter, no gain
     settings.integral_limit = 0.10f;
     settings.output_limit = 0.30f;
     settings.derivative_filter_hz = 40.0f;
@@ -1088,10 +1119,11 @@ static Pid::Settings yaw_speed_pid_settings()
 static Pid::Settings flow_speed_pid_settings()
 {
     Pid::Settings settings;
-    settings.proportional_gain = 5.0f;
-    settings.integral_gain = 0.3f;
-    settings.derivative_gain = 0.0f;
-    settings.integral_limit = 5.0f; // deg of steady lean it can learn, 2 was too little against a steady push
+    settings.proportional_gain = 11.0f; // 7 let it swing after a push (2026-11-30), INAV is about 11.7 deg per m/s
+    settings.integral_gain = 1.0f; // 0.3 took about 30 s to learn a steady push, 1.5 swung slowly (6 s)
+    settings.derivative_gain = 1.0f; // deg per m/s2, damps the swing, 3.0 rocked 3-5 Hz on the flow steps (2026-11-30)
+    settings.derivative_filter_hz = 2.0f; // same as INAV
+    settings.integral_limit = 8.0f; // deg of steady lean it can learn, pushes needed about 8 (flight 2026-11-26)
     settings.output_limit = MAX_HOLD_TILT_DEG;
     return settings;
 }
@@ -1226,7 +1258,11 @@ struct FlightStatus
     float climb_speed, target_climb_speed; // m/s
     float hover_throttle;
     float position_x, position_y; // m from the flow, turned with the yaw
+    float flow_position_x, flow_position_y; // m, flow only, no tilt guess in it
     float hold_x, hold_y; // m, where position hold wants to be
+    float flow_forward_raw, flow_right_raw; // m/s, flow times height, rotation still in
+    float accel_forward, accel_right; // m/s2 from the BNO
+    float accel_offset_forward, accel_offset_right; // m/s2, learned from the flow
 };
 
 static QueueHandle_t status_mailbox;
@@ -1276,6 +1312,14 @@ struct FlightLogLine
     int16_t position_y; // m x1000
     int16_t hold_x; // m x1000
     int16_t hold_y; // m x1000
+    int16_t flow_forward_raw; // m/s x1000
+    int16_t flow_right_raw; // m/s x1000
+    int16_t accel_forward; // m/s2 x1000
+    int16_t accel_right; // m/s2 x1000
+    int16_t accel_offset_forward; // m/s2 x1000
+    int16_t accel_offset_right; // m/s2 x1000
+    int16_t flow_position_x; // m x1000
+    int16_t flow_position_y; // m x1000
 };
 
 static FlightLogLine flight_log[FLIGHT_LOG_SIZE];
@@ -1329,6 +1373,14 @@ static void flight_log_add(const FlightStatus &status)
     line.position_y = to_log_number(status.position_y, 1000.0f);
     line.hold_x = to_log_number(status.hold_x, 1000.0f);
     line.hold_y = to_log_number(status.hold_y, 1000.0f);
+    line.flow_forward_raw = to_log_number(status.flow_forward_raw, 1000.0f);
+    line.flow_right_raw = to_log_number(status.flow_right_raw, 1000.0f);
+    line.accel_forward = to_log_number(status.accel_forward, 1000.0f);
+    line.accel_right = to_log_number(status.accel_right, 1000.0f);
+    line.accel_offset_forward = to_log_number(status.accel_offset_forward, 1000.0f);
+    line.accel_offset_right = to_log_number(status.accel_offset_right, 1000.0f);
+    line.flow_position_x = to_log_number(status.flow_position_x, 1000.0f);
+    line.flow_position_y = to_log_number(status.flow_position_y, 1000.0f);
 
     flight_log_next = (flight_log_next + 1) % FLIGHT_LOG_SIZE;
     if (flight_log_count < FLIGHT_LOG_SIZE) flight_log_count++;
@@ -1347,11 +1399,13 @@ static void flight_log_print()
            "yaw_speed,yaw_target,roll,pitch,yaw,roll_speed,pitch_speed,imu_resets,bad_imu_reads,gyro_only,bno_roll,bno_pitch,"
            "flow_ok,flow_hold,flow_quality,flow_distance,forward_speed,right_speed,"
            "auto_phase,range_ok,height,target_height,climb_speed,target_climb_speed,hover_throttle,land_reason,"
-           "target_roll,target_pitch,position_x,position_y,hold_x,hold_y\n");
+           "target_roll,target_pitch,position_x,position_y,hold_x,hold_y,"
+           "flow_forward_raw,flow_right_raw,accel_forward,accel_right,accel_offset_forward,accel_offset_right,"
+           "flow_position_x,flow_position_y\n");
     for (int i = 0; i < count; i++)
     {
         const FlightLogLine &line = flight_log[(first + i) % FLIGHT_LOG_SIZE];
-        printf("%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%.1f,%.1f,%u,%u,%u,%.3f,%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f\n",
+        printf("%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%.1f,%.1f,%u,%u,%u,%.3f,%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                (line.time_ms - start_ms) / 1000.0f,
                line.throttle / 1000.0f,
                line.motor_power[0] / 1000.0f, line.motor_power[1] / 1000.0f,
@@ -1367,7 +1421,11 @@ static void flight_log_print()
                line.height / 1000.0f, line.target_height / 1000.0f, line.climb_speed / 1000.0f,
                line.target_climb_speed / 1000.0f, line.hover_throttle / 1000.0f, line.land_reason,
                line.target_roll / 10.0f, line.target_pitch / 10.0f,
-               line.position_x / 1000.0f, line.position_y / 1000.0f, line.hold_x / 1000.0f, line.hold_y / 1000.0f);
+               line.position_x / 1000.0f, line.position_y / 1000.0f, line.hold_x / 1000.0f, line.hold_y / 1000.0f,
+               line.flow_forward_raw / 1000.0f, line.flow_right_raw / 1000.0f,
+               line.accel_forward / 1000.0f, line.accel_right / 1000.0f,
+               line.accel_offset_forward / 1000.0f, line.accel_offset_right / 1000.0f,
+               line.flow_position_x / 1000.0f, line.flow_position_y / 1000.0f);
     }
     printf("=== FLIGHT LOG END ===\n");
 }
@@ -1398,6 +1456,10 @@ static void enable_flight_reports(BNO08x &bno)
     {
         DEBUG_PRINTF("Could not enable gyroscope\n");
     }
+    if (!bno.enableReport(SH2_LINEAR_ACCELERATION, 10000)) // 100 Hz, for the flow speed
+    {
+        DEBUG_PRINTF("Could not enable linear acceleration\n");
+    }
     if (!bno.enableReport(SH2_ROTATION_VECTOR, 20000)) // 50 Hz, compass only
     {
         DEBUG_PRINTF("Could not enable rotation vector\n");
@@ -1427,6 +1489,54 @@ static void reset_all_pids()
     height_pid.reset();
     climb_speed_pid.reset();
 }
+
+// gyro kept for a short time, the flow uses the gyro from when its picture was taken
+static constexpr int GYRO_HISTORY_SIZE = 64; // 160 ms at 400 Hz
+
+struct GyroSample
+{
+    uint32_t time_us;
+    float roll_speed; // deg/s
+    float pitch_speed; // deg/s
+};
+
+static GyroSample gyro_history[GYRO_HISTORY_SIZE]; // not on the task stack
+static int gyro_history_next = 0;
+
+// average roll / pitch speed between two times, false if no gyro in there
+static bool gyro_average_between(const GyroSample *history, uint32_t from_us, uint32_t to_us, float &roll_speed, float &pitch_speed)
+{
+    float roll_sum = 0.0f, pitch_sum = 0.0f;
+    int count = 0;
+    for (int i = 0; i < GYRO_HISTORY_SIZE; i++)
+    {
+        if ((int32_t)(history[i].time_us - from_us) >= 0 && (int32_t)(to_us - history[i].time_us) >= 0)
+        {
+            roll_sum += history[i].roll_speed;
+            pitch_sum += history[i].pitch_speed;
+            count++;
+        }
+    }
+    if (count == 0) return false;
+    roll_speed = roll_sum / count;
+    pitch_speed = pitch_sum / count;
+    return true;
+}
+
+// blended speed kept for a short time, the late flow gets compared with the speed from back then
+static constexpr int SPEED_HISTORY_SIZE = 64; // 320 ms, one every 5 ms
+static constexpr uint32_t SPEED_HISTORY_STEP_US = 5000;
+static constexpr uint32_t SPEED_HISTORY_MAX_GAP_US = 30000; // nothing this close = use the speed now
+
+struct SpeedSample
+{
+    uint32_t time_us;
+    float forward_speed; // m/s
+    float right_speed; // m/s
+};
+
+static SpeedSample speed_history[SPEED_HISTORY_SIZE]; // not on the task stack
+static int speed_history_next = 0;
 
 
 void flight_control_task(void *pvParameters)
@@ -1527,6 +1637,19 @@ void flight_control_task(void *pvParameters)
     bool flow_usable = false;
     float forward_speed = 0.0f, right_speed = 0.0f; // m/s
     float position_x = 0.0f, position_y = 0.0f;
+    float flow_position_x = 0.0f, flow_position_y = 0.0f; // m, flow only
+    float flow_forward_raw = 0.0f, flow_right_raw = 0.0f; // m/s, flow times height, rotation still in
+    uint32_t last_speed_sample_us = 0;
+    bool speed_starting = false; // first flow frame sets the speed
+
+    // BNO linear acceleration, drone axes
+    float accel_forward = 0.0f, accel_right = 0.0f; // m/s2
+    float accel_offset_forward = 0.0f, accel_offset_right = 0.0f; // m/s2, learned from the flow
+    float accel_speed_change_forward = 0.0f, accel_speed_change_right = 0.0f; // m/s since the last loop
+    uint64_t last_accel_timestamp = 0;
+    uint32_t last_accel_us = 0;
+    uint32_t last_tilt_us = 0;
+    bool have_accel = false;
     float hold_x = 0.0f, hold_y = 0.0f;
     bool flow_holding = false;
     bool hold_point_set = false;
@@ -1613,9 +1736,29 @@ void flight_control_task(void *pvParameters)
                     untrimmed_pitch += IMU_PITCH_DIRECTION * value.un.gyroscope.y * RAD2DEG * gyro_step;
                     yaw_deg += IMU_YAW_DIRECTION * value.un.gyroscope.z * RAD2DEG * gyro_step;
                 }
+                // raw gyro for the flow, it gets averaged over one flow frame
+                GyroSample &sample = gyro_history[gyro_history_next];
+                sample.time_us = time_us_32();
+                sample.roll_speed = IMU_ROLL_DIRECTION * value.un.gyroscope.x * RAD2DEG;
+                sample.pitch_speed = IMU_PITCH_DIRECTION * value.un.gyroscope.y * RAD2DEG;
+                gyro_history_next = (gyro_history_next + 1) % GYRO_HISTORY_SIZE;
+
                 last_gyro_us = time_us_32();
                 have_gyro = true;
                 new_gyro = true;
+            }
+            else if (value.sensorId == SH2_LINEAR_ACCELERATION)
+            {
+                float accel_step = (float)(value.timestamp - last_accel_timestamp) * 1e-6f;
+                last_accel_timestamp = value.timestamp;
+                if (!have_accel || accel_step <= 0.0f || accel_step > 0.05f) accel_step = 0.01f;
+
+                accel_forward = ACCEL_FORWARD_DIRECTION * value.un.linearAcceleration.x;
+                accel_right = ACCEL_RIGHT_DIRECTION * value.un.linearAcceleration.y;
+                accel_speed_change_forward += (accel_forward - accel_offset_forward) * accel_step;
+                accel_speed_change_right += (accel_right - accel_offset_right) * accel_step;
+                last_accel_us = time_us_32();
+                have_accel = true;
             }
             else if (value.sensorId == SH2_ROTATION_VECTOR)
             {
@@ -1717,12 +1860,53 @@ void flight_control_task(void *pvParameters)
                       flow.distance_m >= FLOW_MIN_HEIGHT_M && flow.distance_m <= FLOW_MAX_HEIGHT_M &&
                       fabsf(roll_deg) < FLOW_MAX_TILT_DEG && fabsf(pitch_deg) < FLOW_MAX_TILT_DEG;
 
+        // BNO angle bad = its gravity is in the accel too, flow only then
+        bool accel_ok = USE_ACCEL_BLEND && have_accel && !gyro_only && (now_us - last_accel_us) < ACCEL_TIMEOUT_US;
+
+        if (USE_TILT_BLEND)
+        {
+            // tilt takes the place of the BNO accel
+            float tilt_step = (now_us - last_tilt_us) * 1e-6f;
+            last_tilt_us = now_us;
+            if (tilt_step > 0.02f) tilt_step = 0.02f;
+
+            // nose down = forward, right side down = right
+            accel_forward = -TILT_ACCEL_GAIN * GRAVITY * tanf(pitch_deg / RAD2DEG);
+            accel_right = TILT_ACCEL_GAIN * GRAVITY * tanf(roll_deg / RAD2DEG);
+            accel_speed_change_forward = (accel_forward - TILT_DRAG * forward_speed - accel_offset_forward) * tilt_step;
+            accel_speed_change_right = (accel_right - TILT_DRAG * right_speed - accel_offset_right) * tilt_step;
+            accel_ok = true;
+        }
+
         if (flow_usable && !flow_was_usable)
         {
             forward_speed = 0.0f;
             right_speed = 0.0f;
+            speed_starting = true;
             last_flow_received_ms = flow.received_ms;
+            // flow only position starts where the position is, no jump
+            flow_position_x = position_x;
+            flow_position_y = position_y;
         }
+
+        // accel moves the speed between the flow frames
+        if (flow_usable && accel_ok && !speed_starting)
+        {
+            forward_speed += accel_speed_change_forward;
+            right_speed += accel_speed_change_right;
+
+            if (now_us - last_speed_sample_us >= SPEED_HISTORY_STEP_US)
+            {
+                last_speed_sample_us = now_us;
+                SpeedSample &sample = speed_history[speed_history_next];
+                sample.time_us = now_us;
+                sample.forward_speed = forward_speed;
+                sample.right_speed = right_speed;
+                speed_history_next = (speed_history_next + 1) % SPEED_HISTORY_SIZE;
+            }
+        }
+        accel_speed_change_forward = 0.0f;
+        accel_speed_change_right = 0.0f;
 
         if (new_flow && flow_usable)
         {
@@ -1730,17 +1914,80 @@ void flight_control_task(void *pvParameters)
             float flow_right = FLOW_SWAP_AXES ? flow.flow_x : flow.flow_y;
             flow_forward *= FLOW_FORWARD_DIRECTION;
             flow_right *= FLOW_RIGHT_DIRECTION;
+            flow_forward_raw = flow_forward * flow.distance_m;
+            flow_right_raw = flow_right * flow.distance_m;
+
+            // when the flow picture was taken
+            uint32_t picture_us = flow.received_us - FLOW_DELAY_US;
 
             if (FLOW_REMOVE_ROTATION)
             {
-                // nose down looks like going forward, roll right looks like going right
-                flow_forward += pitch_speed / RAD2DEG;
-                flow_right -= roll_speed / RAD2DEG;
+                // gyro over the same frame as the picture, not the gyro now
+                float picture_roll_speed = roll_speed;
+                float picture_pitch_speed = pitch_speed;
+                gyro_average_between(gyro_history, picture_us - FLOW_FRAME_US / 2, picture_us + FLOW_FRAME_US / 2,
+                                     picture_roll_speed, picture_pitch_speed);
+
+                // nose up looks like going forward, roll right looks like going left (flight log 2026-11-26)
+                flow_forward -= picture_pitch_speed / RAD2DEG;
+                flow_right += picture_roll_speed / RAD2DEG;
             }
 
             // flow is per metre, times the distance = ground speed
-            forward_speed += FLOW_SPEED_FILTER * (flow_forward * flow.distance_m - forward_speed);
-            right_speed += FLOW_SPEED_FILTER * (flow_right * flow.distance_m - right_speed);
+            float flow_forward_speed = flow_forward * flow.distance_m;
+            float flow_right_speed = flow_right * flow.distance_m;
+
+            if (!accel_ok)
+            {
+                forward_speed += FLOW_SPEED_FILTER * (flow_forward_speed - forward_speed);
+                right_speed += FLOW_SPEED_FILTER * (flow_right_speed - right_speed);
+            }
+            else if (speed_starting)
+            {
+                // start from the flow, old speeds thrown away
+                forward_speed = flow_forward_speed;
+                right_speed = flow_right_speed;
+                for (int i = 0; i < SPEED_HISTORY_SIZE; i++) speed_history[i].time_us = now_us - 1000000;
+                speed_starting = false;
+            }
+            else
+            {
+                // our speed back when the picture was taken
+                float forward_then = forward_speed;
+                float right_then = right_speed;
+                uint32_t closest_us = SPEED_HISTORY_MAX_GAP_US;
+                for (int i = 0; i < SPEED_HISTORY_SIZE; i++)
+                {
+                    int32_t apart_us = (int32_t)(speed_history[i].time_us - picture_us);
+                    if (apart_us < 0) apart_us = -apart_us;
+                    if ((uint32_t)apart_us < closest_us)
+                    {
+                        closest_us = apart_us;
+                        forward_then = speed_history[i].forward_speed;
+                        right_then = speed_history[i].right_speed;
+                    }
+                }
+
+                float forward_difference = flow_forward_speed - forward_then;
+                float right_difference = flow_right_speed - right_then;
+
+                // pull to the flow, the kept speeds move too so the next frame isn't counted twice
+                forward_speed += FLOW_SPEED_PULL * forward_difference;
+                right_speed += FLOW_SPEED_PULL * right_difference;
+                for (int i = 0; i < SPEED_HISTORY_SIZE; i++)
+                {
+                    speed_history[i].forward_speed += FLOW_SPEED_PULL * forward_difference;
+                    speed_history[i].right_speed += FLOW_SPEED_PULL * right_difference;
+                }
+
+                // speed keeps ending up under the flow = accel reads too low
+                accel_offset_forward -= ACCEL_OFFSET_PULL * forward_difference;
+                accel_offset_right -= ACCEL_OFFSET_PULL * right_difference;
+                if (accel_offset_forward > MAX_ACCEL_OFFSET) accel_offset_forward = MAX_ACCEL_OFFSET;
+                if (accel_offset_forward < -MAX_ACCEL_OFFSET) accel_offset_forward = -MAX_ACCEL_OFFSET;
+                if (accel_offset_right > MAX_ACCEL_OFFSET) accel_offset_right = MAX_ACCEL_OFFSET;
+                if (accel_offset_right < -MAX_ACCEL_OFFSET) accel_offset_right = -MAX_ACCEL_OFFSET;
+            }
 
             float flow_time_step = (flow.received_ms - last_flow_received_ms) * 0.001f;
             last_flow_received_ms = flow.received_ms;
@@ -1750,6 +1997,17 @@ void flight_control_task(void *pvParameters)
             float yaw_rad = yaw_deg / RAD2DEG;
             position_x += (forward_speed * cosf(yaw_rad) - right_speed * sinf(yaw_rad)) * flow_time_step;
             position_y += (forward_speed * sinf(yaw_rad) + right_speed * cosf(yaw_rad)) * flow_time_step;
+
+            if (USE_FLOW_POSITION)
+            {
+                // flow speed with the rotation taken out, nothing from the tilt guess
+                flow_position_x += (flow_forward_speed * cosf(yaw_rad) - flow_right_speed * sinf(yaw_rad)) * flow_time_step;
+                flow_position_y += (flow_forward_speed * sinf(yaw_rad) + flow_right_speed * cosf(yaw_rad)) * flow_time_step;
+
+                // blended position follows it, so it can't wander off from the flow
+                position_x += FLOW_POSITION_PULL * (flow_position_x - position_x) * flow_time_step;
+                position_y += FLOW_POSITION_PULL * (flow_position_y - position_y) * flow_time_step;
+            }
         }
 
         //--------------------Laser height-------------------------//
@@ -2203,10 +2461,9 @@ void flight_control_task(void *pvParameters)
             {
                 if (!flow_holding)
                 {
+                    // speed PIDs not reset, keeps the lean it learned, the push is still there
                     flow_holding = true;
                     hold_point_set = false;
-                    forward_speed_pid.reset();
-                    right_speed_pid.reset();
                 }
 
                 float target_forward_speed = 0.0f;
@@ -2368,8 +2625,16 @@ void flight_control_task(void *pvParameters)
             status.climb_speed = climb_speed;
             status.target_climb_speed = target_climb_speed;
             status.hover_throttle = hover_throttle;
+            status.flow_forward_raw = flow_forward_raw;
+            status.flow_right_raw = flow_right_raw;
+            status.accel_forward = accel_forward;
+            status.accel_right = accel_right;
+            status.accel_offset_forward = accel_offset_forward;
+            status.accel_offset_right = accel_offset_right;
             status.position_x = position_x;
             status.position_y = position_y;
+            status.flow_position_x = flow_position_x;
+            status.flow_position_y = flow_position_y;
             status.hold_x = hold_x;
             status.hold_y = hold_y;
 
@@ -2476,6 +2741,13 @@ void flight_telemetry_task(void *pvParameters)
                        status.forward_speed, status.right_speed, status.flow_hold);
                 if (!status.armed && status.arm_blocked_by) printf(" | no arm: %s", status.arm_blocked_by);
                 printf("\n");
+                if (speed_print_on)
+                {
+                    printf("SPEED flow %d | fwd flow %+.2f blend %+.2f accel %+.2f offset %+.2f | right flow %+.2f blend %+.2f accel %+.2f offset %+.2f\n",
+                           status.flow_ok,
+                           status.flow_forward_raw, status.forward_speed, status.accel_forward, status.accel_offset_forward,
+                           status.flow_right_raw, status.right_speed, status.accel_right, status.accel_offset_right);
+                }
             }
         }
 
@@ -2496,6 +2768,11 @@ void flight_telemetry_task(void *pvParameters)
         {
             channels_print_on = !channels_print_on;
             printf("Channels print %s\n", channels_print_on ? "on" : "off");
+        }
+        else if (command == CMD_SPEED)
+        {
+            speed_print_on = !speed_print_on;
+            printf("Speed print %s\n", speed_print_on ? "on" : "off");
         }
         else if (command == CMD_FLOW)
         {

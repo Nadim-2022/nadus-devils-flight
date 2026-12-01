@@ -31,6 +31,7 @@ namespace Sensors
     {
         uint32_t sensor_time_ms = 0; // sensor's own clock
         uint32_t received_ms = 0; // pico time when the frame came in
+        uint32_t received_us = 0; // same in us, to line up with the gyro
         uint32_t frame_count = 0; // goes up by one every good frame
 
         uint32_t distance_mm = 0; // 0 = no reading

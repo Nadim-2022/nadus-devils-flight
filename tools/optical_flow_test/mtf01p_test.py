@@ -170,7 +170,7 @@ def raw_dump(port):
 
 def main():
     parser = argparse.ArgumentParser(description="MTF-01P bench test")
-    parser.add_argument("--port", default="/dev/ttyUSB0")
+    parser.add_argument("--port", default="/dev/ttyUSB3")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--rate", type=float, default=10.0, help="prints per second")
     parser.add_argument("--raw", action="store_true", help="hex dump instead of decoding")

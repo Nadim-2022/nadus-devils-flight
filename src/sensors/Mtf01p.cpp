@@ -106,6 +106,7 @@ namespace Sensors
         reading.flow_ok = reading.flow_status == FLOW_STATUS_OK;
 
         reading.received_ms = to_ms_since_boot(get_absolute_time());
+        reading.received_us = time_us_32();
         reading.frame_count++;
     }
 

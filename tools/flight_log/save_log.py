@@ -37,6 +37,8 @@ LOGS_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 def read_log(port):
     port.reset_input_buffer()
     port.write(b"log\n")
+    time.sleep(1)  # give the Pico a chance to start printing
+    port.write(b"log\n") # send it twice, the first one can be lost if the Pico is still booting
 
     expected_lines = None
     header = None

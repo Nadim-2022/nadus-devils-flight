@@ -1026,6 +1026,7 @@ static constexpr float FLOW_RIGHT_DIRECTION = +1.0f;
 static constexpr float POSITION_GAIN = 1.0f; // m/s back per m away from the hold point, 0.7 was soft once the flow tilt fix was in
 static constexpr float MAX_HOLD_SPEED_M_S = 0.5f;
 static constexpr float MAX_HOLD_TILT_DEG = 12.0f;
+static constexpr float HOLD_LEAN_FILTER_HZ = 5.0f; // smooths the hold lean, the flow steps make it jumpy
 static constexpr float BRAKE_DONE_SPEED_M_S = 0.3f; // sticks let go, hold point set below this speed
 
 // Auto height, laser only (no BMP581)
@@ -1703,6 +1704,7 @@ void flight_control_task(void *pvParameters)
     bool have_accel = false;
     float hold_x = 0.0f, hold_y = 0.0f;
     bool flow_holding = false;
+    float smooth_hold_roll = 0.0f, smooth_hold_pitch = 0.0f; // deg, hold lean after the filter
     bool hold_point_set = false;
 
     // auto mode, height from the laser
@@ -2592,6 +2594,8 @@ void flight_control_task(void *pvParameters)
                     // speed PIDs not reset, keeps the lean it learned, the push is still there
                     flow_holding = true;
                     hold_point_set = false;
+                    smooth_hold_roll = 0.0f;
+                    smooth_hold_pitch = 0.0f;
                 }
 
                 float target_forward_speed = 0.0f;
@@ -2625,8 +2629,15 @@ void flight_control_task(void *pvParameters)
                 }
 
                 // nose down to go forward, right side down to go right
-                target_pitch = -forward_speed_pid.calculate(target_forward_speed, forward_speed, time_step);
-                target_roll = right_speed_pid.calculate(target_right_speed, right_speed, time_step);
+                float wanted_pitch = -forward_speed_pid.calculate(target_forward_speed, forward_speed, time_step);
+                float wanted_roll = right_speed_pid.calculate(target_right_speed, right_speed, time_step);
+
+                // smooth it, a gust still gets a firm answer but without the jerks
+                float lean_smoothing = time_step / (time_step + 1.0f / (2.0f * 3.14159265f * HOLD_LEAN_FILTER_HZ));
+                smooth_hold_pitch += lean_smoothing * (wanted_pitch - smooth_hold_pitch);
+                smooth_hold_roll += lean_smoothing * (wanted_roll - smooth_hold_roll);
+                target_pitch = smooth_hold_pitch;
+                target_roll = smooth_hold_roll;
             }
             else
             {

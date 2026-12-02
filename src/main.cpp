@@ -82,6 +82,7 @@ static QueueHandle_t flow_mailbox;
 static volatile bool flow_print_on = false; // "flow" command, raw sensor print
 static volatile bool channels_print_on = false; // "channels" command, all RC channels
 static volatile bool speed_print_on = false; // "speed" command, flow / accel / blended speed
+static volatile bool lag_test_requested = false; // "lag" command, BNO angle against the gyro, props off
 
 // --- Channel setup (ELRS default AETR order) ---
 #define CH_THROTTLE   2      // CH3 = index 2
@@ -103,6 +104,7 @@ enum SerialCmd {
     CMD_FLOW, // "flow"
     CMD_CHANNELS, // "channels"
     CMD_SPEED, // "speed"
+    CMD_LAG, // "lag"
     CMD_UNKNOWN
 };
 
@@ -133,6 +135,7 @@ SerialCmd serial_poll_command(void) {
             if (strcmp(line, "flow") == 0) return CMD_FLOW;
             if (strcmp(line, "channels") == 0) return CMD_CHANNELS;
             if (strcmp(line, "speed") == 0) return CMD_SPEED;
+            if (strcmp(line, "lag") == 0) return CMD_LAG;
             return CMD_UNKNOWN;
         }
         if (len < sizeof(line) - 1) {
@@ -1094,12 +1097,12 @@ static Pid::Settings angle_pid_settings()
 static Pid::Settings roll_pitch_speed_pid_settings()
 {
     Pid::Settings settings;
-    settings.proportional_gain = 0.0010f;
+    settings.proportional_gain = 0.0010f; // best, 0.0013 and 0.0008 both shook more at 4 Hz (2026-12-01)
     settings.integral_gain = 0.0015f;
-    settings.derivative_gain = 0.0f; // 0.00001 doubled motor jitter, no gain
+    settings.derivative_gain = 0.0000075f; // brakes the 4 Hz wobble, 0.000005 cut it by a third with cool motors (2026-12-02), 0.00001 with 40 Hz filter doubled motor jitter
     settings.integral_limit = 0.10f;
     settings.output_limit = 0.30f;
-    settings.derivative_filter_hz = 40.0f;
+    settings.derivative_filter_hz = 20.0f; // was 40, less motor vibration in the D
     return settings;
 }
 
@@ -1263,6 +1266,9 @@ struct FlightStatus
     float flow_forward_raw, flow_right_raw; // m/s, flow times height, rotation still in
     float accel_forward, accel_right; // m/s2 from the BNO
     float accel_offset_forward, accel_offset_right; // m/s2, learned from the flow
+    float target_roll_speed, target_pitch_speed; // deg/s, what the angle loop asks for
+    float roll_correction, pitch_correction; // what the rate loop sends to the motors
+    uint16_t game_rotation_hz, gyro_hz, linear_accel_hz, rotation_vector_hz; // BNO reports really coming in
 };
 
 static QueueHandle_t status_mailbox;
@@ -1320,6 +1326,14 @@ struct FlightLogLine
     int16_t accel_offset_right; // m/s2 x1000
     int16_t flow_position_x; // m x1000
     int16_t flow_position_y; // m x1000
+    int16_t target_roll_speed; // deg/s x10
+    int16_t target_pitch_speed; // deg/s x10
+    int16_t roll_correction; // x10000
+    int16_t pitch_correction; // x10000
+    uint16_t game_rotation_hz;
+    uint16_t gyro_hz;
+    uint16_t linear_accel_hz;
+    uint16_t rotation_vector_hz;
 };
 
 static FlightLogLine flight_log[FLIGHT_LOG_SIZE];
@@ -1381,6 +1395,14 @@ static void flight_log_add(const FlightStatus &status)
     line.accel_offset_right = to_log_number(status.accel_offset_right, 1000.0f);
     line.flow_position_x = to_log_number(status.flow_position_x, 1000.0f);
     line.flow_position_y = to_log_number(status.flow_position_y, 1000.0f);
+    line.target_roll_speed = to_log_number(status.target_roll_speed, 10.0f);
+    line.target_pitch_speed = to_log_number(status.target_pitch_speed, 10.0f);
+    line.roll_correction = to_log_number(status.roll_correction, 10000.0f);
+    line.pitch_correction = to_log_number(status.pitch_correction, 10000.0f);
+    line.game_rotation_hz = status.game_rotation_hz;
+    line.gyro_hz = status.gyro_hz;
+    line.linear_accel_hz = status.linear_accel_hz;
+    line.rotation_vector_hz = status.rotation_vector_hz;
 
     flight_log_next = (flight_log_next + 1) % FLIGHT_LOG_SIZE;
     if (flight_log_count < FLIGHT_LOG_SIZE) flight_log_count++;
@@ -1401,11 +1423,12 @@ static void flight_log_print()
            "auto_phase,range_ok,height,target_height,climb_speed,target_climb_speed,hover_throttle,land_reason,"
            "target_roll,target_pitch,position_x,position_y,hold_x,hold_y,"
            "flow_forward_raw,flow_right_raw,accel_forward,accel_right,accel_offset_forward,accel_offset_right,"
-           "flow_position_x,flow_position_y\n");
+           "flow_position_x,flow_position_y,target_roll_speed,target_pitch_speed,roll_correction,pitch_correction,"
+           "game_rotation_hz,gyro_hz,linear_accel_hz,rotation_vector_hz\n");
     for (int i = 0; i < count; i++)
     {
         const FlightLogLine &line = flight_log[(first + i) % FLIGHT_LOG_SIZE];
-        printf("%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%.1f,%.1f,%u,%u,%u,%.3f,%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+        printf("%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%u,%u,%.1f,%.1f,%u,%u,%u,%.3f,%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.4f,%.4f,%u,%u,%u,%u\n",
                (line.time_ms - start_ms) / 1000.0f,
                line.throttle / 1000.0f,
                line.motor_power[0] / 1000.0f, line.motor_power[1] / 1000.0f,
@@ -1425,7 +1448,10 @@ static void flight_log_print()
                line.flow_forward_raw / 1000.0f, line.flow_right_raw / 1000.0f,
                line.accel_forward / 1000.0f, line.accel_right / 1000.0f,
                line.accel_offset_forward / 1000.0f, line.accel_offset_right / 1000.0f,
-               line.flow_position_x / 1000.0f, line.flow_position_y / 1000.0f);
+               line.flow_position_x / 1000.0f, line.flow_position_y / 1000.0f,
+               line.target_roll_speed / 10.0f, line.target_pitch_speed / 10.0f,
+               line.roll_correction / 10000.0f, line.pitch_correction / 10000.0f,
+               line.game_rotation_hz, line.gyro_hz, line.linear_accel_hz, line.rotation_vector_hz);
     }
     printf("=== FLIGHT LOG END ===\n");
 }
@@ -1522,6 +1548,18 @@ static bool gyro_average_between(const GyroSample *history, uint32_t from_us, ui
     pitch_speed = pitch_sum / count;
     return true;
 }
+
+// "lag" test, props off: rock the drone by hand, the BNO angle change is matched
+// against the gyro from a bit earlier, the best match = how late the angle comes in
+static constexpr int LAG_STEPS = 32; // 0 to 77.5 ms
+static constexpr uint32_t LAG_STEP_US = 2500;
+static constexpr uint32_t LAG_TEST_US = 10000000; // 10 s of rocking
+static float lag_roll_error[LAG_STEPS];
+static float lag_pitch_error[LAG_STEPS];
+static float lag_roll_motion = 0.0f, lag_pitch_motion = 0.0f; // how much it was rocked
+static volatile bool lag_result_ready = false;
+static volatile float lag_roll_ms = 0.0f, lag_pitch_ms = 0.0f;
+static volatile float lag_roll_match = 0.0f, lag_pitch_match = 0.0f; // 1 = angle and gyro agree fully
 
 // blended speed kept for a short time, the late flow gets compared with the speed from back then
 static constexpr int SPEED_HISTORY_SIZE = 64; // 320 ms, one every 5 ms
@@ -1623,7 +1661,20 @@ void flight_control_task(void *pvParameters)
     uint8_t disarm_reason = DISARM_NONE;
 
     float target_roll = 0.0f, target_pitch = 0.0f, target_yaw_speed = 0.0f;
+    float target_roll_speed = 0.0f, target_pitch_speed = 0.0f; // deg/s, angle loop out
+    float roll_correction = 0.0f, pitch_correction = 0.0f; // rate loop out
     float motor_power[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // BNO reports counted for one second
+    uint32_t game_rotation_count = 0, gyro_count = 0, linear_accel_count = 0, rotation_vector_count = 0;
+    uint16_t game_rotation_hz = 0, gyro_hz = 0, linear_accel_hz = 0, rotation_vector_hz = 0;
+
+    // lag test
+    bool lag_testing = false;
+    uint32_t lag_test_start_us = 0;
+    uint32_t lag_last_attitude_us = 0;
+    float lag_last_roll = 0.0f, lag_last_pitch = 0.0f;
+    bool lag_have_last = false;
 
     uint32_t loop_count = 0, loop_hz = 0, last_hz_ms = 0, last_status_ms = 0;
     uint32_t last_armed_ms = 0;
@@ -1697,6 +1748,7 @@ void flight_control_task(void *pvParameters)
         {
             if (value.sensorId == SH2_GAME_ROTATION_VECTOR)
             {
+                game_rotation_count++;
                 float new_qr = value.un.gameRotationVector.real;
                 float new_qi = value.un.gameRotationVector.i;
                 float new_qj = value.un.gameRotationVector.j;
@@ -1719,6 +1771,7 @@ void flight_control_task(void *pvParameters)
             }
             else if (value.sensorId == SH2_GYROSCOPE_CALIBRATED)
             {
+                gyro_count++;
                 // low pass, the drone moves slow, the vibration is fast
                 float gyro_step = (float)(value.timestamp - last_gyro_timestamp) * 1e-6f;
                 last_gyro_timestamp = value.timestamp;
@@ -1749,6 +1802,7 @@ void flight_control_task(void *pvParameters)
             }
             else if (value.sensorId == SH2_LINEAR_ACCELERATION)
             {
+                linear_accel_count++;
                 float accel_step = (float)(value.timestamp - last_accel_timestamp) * 1e-6f;
                 last_accel_timestamp = value.timestamp;
                 if (!have_accel || accel_step <= 0.0f || accel_step > 0.05f) accel_step = 0.01f;
@@ -1762,6 +1816,7 @@ void flight_control_task(void *pvParameters)
             }
             else if (value.sensorId == SH2_ROTATION_VECTOR)
             {
+                rotation_vector_count++;
                 // compass heading, print only
                 float mr = value.un.rotationVector.real;
                 float mi = value.un.rotationVector.i;
@@ -1833,6 +1888,79 @@ void flight_control_task(void *pvParameters)
         roll_speed = IMU_ROLL_DIRECTION * gyro_x * RAD2DEG;
         pitch_speed = IMU_PITCH_DIRECTION * gyro_y * RAD2DEG;
         yaw_speed = IMU_YAW_DIRECTION * gyro_z * RAD2DEG;
+
+        //--------------------Lag test-------------------------//
+        // props off, disarmed only
+        if (lag_test_requested && !armed)
+        {
+            lag_test_requested = false;
+            for (int i = 0; i < LAG_STEPS; i++)
+            {
+                lag_roll_error[i] = 0.0f;
+                lag_pitch_error[i] = 0.0f;
+            }
+            lag_roll_motion = 0.0f;
+            lag_pitch_motion = 0.0f;
+            lag_have_last = false;
+            lag_test_start_us = now_us;
+            lag_testing = true;
+        }
+        if (lag_testing && armed) lag_testing = false;
+
+        if (lag_testing && new_attitude && !gyro_only)
+        {
+            if (lag_have_last)
+            {
+                float angle_time = (now_us - lag_last_attitude_us) * 1e-6f;
+                if (angle_time > 0.0005f && angle_time < 0.02f)
+                {
+                    // tilt speed from the BNO angle
+                    float angle_roll_speed = (untrimmed_roll - lag_last_roll) / angle_time;
+                    float angle_pitch_speed = (untrimmed_pitch - lag_last_pitch) / angle_time;
+                    lag_roll_motion += angle_roll_speed * angle_roll_speed;
+                    lag_pitch_motion += angle_pitch_speed * angle_pitch_speed;
+
+                    // same time span of gyro, moved back by each lag
+                    for (int i = 0; i < LAG_STEPS; i++)
+                    {
+                        uint32_t lag_us = i * LAG_STEP_US;
+                        float gyro_roll = 0.0f, gyro_pitch = 0.0f;
+                        if (gyro_average_between(gyro_history, lag_last_attitude_us - lag_us, now_us - lag_us, gyro_roll, gyro_pitch))
+                        {
+                            lag_roll_error[i] += (angle_roll_speed - gyro_roll) * (angle_roll_speed - gyro_roll);
+                            lag_pitch_error[i] += (angle_pitch_speed - gyro_pitch) * (angle_pitch_speed - gyro_pitch);
+                        }
+                        else
+                        {
+                            // no gyro there, count it as no match
+                            lag_roll_error[i] += angle_roll_speed * angle_roll_speed;
+                            lag_pitch_error[i] += angle_pitch_speed * angle_pitch_speed;
+                        }
+                    }
+                }
+            }
+            lag_last_roll = untrimmed_roll;
+            lag_last_pitch = untrimmed_pitch;
+            lag_last_attitude_us = now_us;
+            lag_have_last = true;
+
+            if (now_us - lag_test_start_us >= LAG_TEST_US)
+            {
+                // smallest difference = the lag
+                int best_roll = 0, best_pitch = 0;
+                for (int i = 1; i < LAG_STEPS; i++)
+                {
+                    if (lag_roll_error[i] < lag_roll_error[best_roll]) best_roll = i;
+                    if (lag_pitch_error[i] < lag_pitch_error[best_pitch]) best_pitch = i;
+                }
+                lag_roll_ms = best_roll * LAG_STEP_US * 0.001f;
+                lag_pitch_ms = best_pitch * LAG_STEP_US * 0.001f;
+                lag_roll_match = lag_roll_motion > 0.0f ? 1.0f - lag_roll_error[best_roll] / lag_roll_motion : 0.0f;
+                lag_pitch_match = lag_pitch_motion > 0.0f ? 1.0f - lag_pitch_error[best_pitch] / lag_pitch_motion : 0.0f;
+                lag_testing = false;
+                lag_result_ready = true;
+            }
+        }
 
         //--------------------RC-------------------------//
         if (xQueuePeek(rc_mailbox, &rc, 0) == pdTRUE) have_rc = true;
@@ -2511,6 +2639,10 @@ void flight_control_task(void *pvParameters)
                 reset_all_pids();
                 motors_at_limit = false;
                 for (int i = 0; i < 4; i++) motor_power[i] = 0.0f;
+                target_roll_speed = 0.0f;
+                target_pitch_speed = 0.0f;
+                roll_correction = 0.0f;
+                pitch_correction = 0.0f;
             }
             else
             {
@@ -2524,12 +2656,12 @@ void flight_control_task(void *pvParameters)
                 yaw_speed_pid.hold_integral(yaw_on_ground || motors_at_limit);
 
                 // angle -> wanted tilt speed
-                float target_roll_speed = roll_angle_pid.calculate(target_roll, roll_deg, time_step);
-                float target_pitch_speed = pitch_angle_pid.calculate(target_pitch, pitch_deg, time_step);
+                target_roll_speed = roll_angle_pid.calculate(target_roll, roll_deg, time_step);
+                target_pitch_speed = pitch_angle_pid.calculate(target_pitch, pitch_deg, time_step);
 
                 // tilt speed -> motor correction
-                float roll_correction = roll_speed_pid.calculate(target_roll_speed, roll_speed, time_step);
-                float pitch_correction = pitch_speed_pid.calculate(target_pitch_speed, pitch_speed, time_step);
+                roll_correction = roll_speed_pid.calculate(target_roll_speed, roll_speed, time_step);
+                pitch_correction = pitch_speed_pid.calculate(target_pitch_speed, pitch_speed, time_step);
                 float yaw_correction = yaw_speed_pid.calculate(target_yaw_speed, yaw_speed, time_step);
 
                 float highest = -1e9f, lowest = 1e9f;
@@ -2570,6 +2702,10 @@ void flight_control_task(void *pvParameters)
             target_roll = 0.0f;
             target_pitch = 0.0f;
             target_yaw_speed = 0.0f;
+            target_roll_speed = 0.0f;
+            target_pitch_speed = 0.0f;
+            roll_correction = 0.0f;
+            pitch_correction = 0.0f;
         }
 
         //--------------------Status-------------------------//
@@ -2577,6 +2713,14 @@ void flight_control_task(void *pvParameters)
         {
             loop_hz = loop_count;
             loop_count = 0;
+            game_rotation_hz = (uint16_t)game_rotation_count;
+            gyro_hz = (uint16_t)gyro_count;
+            linear_accel_hz = (uint16_t)linear_accel_count;
+            rotation_vector_hz = (uint16_t)rotation_vector_count;
+            game_rotation_count = 0;
+            gyro_count = 0;
+            linear_accel_count = 0;
+            rotation_vector_count = 0;
             last_hz_ms = now_ms;
         }
 
@@ -2635,6 +2779,14 @@ void flight_control_task(void *pvParameters)
             status.position_y = position_y;
             status.flow_position_x = flow_position_x;
             status.flow_position_y = flow_position_y;
+            status.target_roll_speed = target_roll_speed;
+            status.target_pitch_speed = target_pitch_speed;
+            status.roll_correction = roll_correction;
+            status.pitch_correction = pitch_correction;
+            status.game_rotation_hz = game_rotation_hz;
+            status.gyro_hz = gyro_hz;
+            status.linear_accel_hz = linear_accel_hz;
+            status.rotation_vector_hz = rotation_vector_hz;
             status.hold_x = hold_x;
             status.hold_y = hold_y;
 
@@ -2739,6 +2891,8 @@ void flight_telemetry_task(void *pvParameters)
                 printf(" | flow %d q %3u d %.2f fwd %+.2f right %+.2f hold %d",
                        status.flow_ok, status.flow_quality, status.flow_distance,
                        status.forward_speed, status.right_speed, status.flow_hold);
+                printf(" | bno Hz angle %u gyro %u accel %u compass %u",
+                       status.game_rotation_hz, status.gyro_hz, status.linear_accel_hz, status.rotation_vector_hz);
                 if (!status.armed && status.arm_blocked_by) printf(" | no arm: %s", status.arm_blocked_by);
                 printf("\n");
                 if (speed_print_on)
@@ -2774,6 +2928,19 @@ void flight_telemetry_task(void *pvParameters)
             speed_print_on = !speed_print_on;
             printf("Speed print %s\n", speed_print_on ? "on" : "off");
         }
+        else if (command == CMD_LAG)
+        {
+            if (was_armed)
+            {
+                printf("Disarm first, props off for the lag test\n");
+            }
+            else
+            {
+                printf("LAG test: props off, rock the drone by hand on roll and pitch for 10 s (about 1-3 times a second)\n");
+                lag_result_ready = false;
+                lag_test_requested = true;
+            }
+        }
         else if (command == CMD_FLOW)
         {
             flow_print_on = !flow_print_on;
@@ -2790,6 +2957,15 @@ void flight_telemetry_task(void *pvParameters)
             {
                 flight_log_print();
             }
+        }
+
+        if (lag_result_ready)
+        {
+            lag_result_ready = false;
+            printf("LAG roll: BNO angle %.1f ms behind the gyro (match %.2f) | pitch: %.1f ms (match %.2f)\n",
+                   lag_roll_ms, lag_roll_match, lag_pitch_ms, lag_pitch_match);
+            printf("LAG bno Hz angle %u gyro %u accel %u compass %u (match under 0.8 = rock it more and run again)\n",
+                   status.game_rotation_hz, status.gyro_hz, status.linear_accel_hz, status.rotation_vector_hz);
         }
 
         vTaskDelay(pdMS_TO_TICKS(20));
